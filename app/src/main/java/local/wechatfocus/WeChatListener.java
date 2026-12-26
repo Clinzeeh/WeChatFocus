@@ -14,6 +14,7 @@ import java.util.Map;
 public final class WeChatListener extends NotificationListenerService {
     static final String CHANNEL = "selected_chat";
     static volatile String lastTitle = "等待微信通知";
+    static volatile boolean connected;
     private final Map<String, Long> seen = new LinkedHashMap<>();
 
     static void ensureChannel(Context context) {
@@ -22,20 +23,53 @@ public final class WeChatListener extends NotificationListenerService {
         context.getSystemService(NotificationManager.class).createNotificationChannel(channel);
     }
 
-    @Override public void onNotificationPosted(StatusBarNotification posted) {
-        if (!"com.tencent.mm".equals(posted.getPackageName())) return;
-        Notification original = posted.getNotification();
-        if ((original.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+    @Override public void onListenerConnected() {
+        live = this;
+        connected = true;
+        refreshTitle();
+    }
 
+    @Override public void onListenerDisconnected() {
+        live = null;
+        connected = false;
+        requestRebind(new android.content.ComponentName(this, WeChatListener.class));
+    }
+
+    private static volatile WeChatListener live;
+
+    static void refreshTitle() {
+        WeChatListener listener = live;
+        if (listener == null) return;
+        StatusBarNotification[] active = listener.getActiveNotifications();
+        if (active == null) return;
+        long newest = Long.MIN_VALUE;
+        for (StatusBarNotification item : active) {
+            String name = titleOf(item);
+            if (name != null && item.getPostTime() > newest) {
+                newest = item.getPostTime();
+                lastTitle = name;
+            }
+        }
+    }
+
+    private static String titleOf(StatusBarNotification posted) {
+        if (!"com.tencent.mm".equals(posted.getPackageName())) return null;
+        Notification original = posted.getNotification();
+        if ((original.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return null;
         Bundle extras = original.extras;
-        if (extras == null) return;
+        if (extras == null) return null;
         CharSequence title = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
         if (title == null || title.toString().trim().isEmpty()) {
             title = extras.getCharSequence(Notification.EXTRA_TITLE);
         }
-        if (title == null || title.toString().trim().isEmpty()) return;
-        String name = title.toString().trim();
+        return title == null || title.toString().trim().isEmpty() ? null : title.toString().trim();
+    }
+
+    @Override public void onNotificationPosted(StatusBarNotification posted) {
+        String name = titleOf(posted);
+        if (name == null) return;
         lastTitle = name;
+        Notification original = posted.getNotification();
 
         SharedPreferences prefs = getSharedPreferences("focus", MODE_PRIVATE);
         if (!prefs.getBoolean("enabled", false)) return;

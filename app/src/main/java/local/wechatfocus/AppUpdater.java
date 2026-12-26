@@ -23,6 +23,8 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class AppUpdater {
     private static final String REPO = "Clinzeeh/WeChatFocus";
+    private static final String MANIFEST =
+            "https://raw.githubusercontent.com/" + REPO + "/main/update.json";
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
     private static final String DOWNLOAD = "https://github.com/" + REPO + "/releases/download/";
     private static final long CHECK_INTERVAL = 24 * 60 * 60 * 1000L;
@@ -49,7 +51,7 @@ final class AppUpdater {
             try {
                 PackageInfo installed = activity.getPackageManager()
                         .getPackageInfo(activity.getPackageName(), 0);
-                Release release = latestRelease();
+                Release release = checkLatestRelease();
                 boolean newer = compareVersions(release.version, installed.versionName) > 0;
                 onUi(() -> {
                     busy = false;
@@ -60,44 +62,66 @@ final class AppUpdater {
                     }
                 });
             } catch (Exception error) {
+                android.util.Log.w("WeChatFocusUpdate", "Update check failed", error);
                 onUi(() -> {
                     busy = false;
-                    if (manual) toast("暂时无法检查更新，请稍后重试");
+                    if (manual) toast("更新服务器暂时无法访问，请稍后重试");
                 });
             }
         }, "release-check").start();
     }
 
-    private Release latestRelease() throws Exception {
+    private Release checkLatestRelease() throws Exception {
+        try {
+            JSONObject manifest = readJson(MANIFEST);
+            return releaseFrom(manifest.getString("version"), manifest.getString("url"),
+                    manifest.getString("digest"), manifest.getLong("size"));
+        } catch (Exception manifestError) {
+            try {
+                return releaseFromApi();
+            } catch (Exception apiError) {
+                apiError.addSuppressed(manifestError);
+                throw apiError;
+            }
+        }
+    }
+
+    private Release releaseFromApi() throws Exception {
+        JSONObject json = readJson(API);
+        String tag = json.getString("tag_name");
+        if (!tag.startsWith("v")) throw new IOException("Invalid release tag");
+        String version = tag.substring(1);
+        JSONArray assets = json.getJSONArray("assets");
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject asset = assets.getJSONObject(i);
+            if (("WeChatFocus-" + version + ".apk").equals(asset.optString("name"))) {
+                return releaseFrom(version, asset.getString("browser_download_url"),
+                        asset.getString("digest"), asset.getLong("size"));
+            }
+        }
+        throw new IOException("APK missing");
+    }
+
+    private static Release releaseFrom(String version, String url, String digest, long size)
+            throws IOException {
+        if (!VERSION.matcher(version).matches()
+                || !url.equals(DOWNLOAD + "v" + version + "/WeChatFocus-" + version + ".apk")
+                || !digest.matches("sha256:[0-9a-f]{64}") || size <= 0 || size > APK_LIMIT) {
+            throw new IOException("Invalid APK metadata");
+        }
+        return new Release(version, url, digest.substring(7), size);
+    }
+
+    private static JSONObject readJson(String url) throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (InputStream stream = open(API, "application/vnd.github+json")) {
+        try (InputStream stream = open(url, "application/json")) {
             byte[] buffer = new byte[8192];
             for (int count; (count = stream.read(buffer)) != -1;) {
                 if (bytes.size() + count > 1024 * 1024) throw new IOException("Release too large");
                 bytes.write(buffer, 0, count);
             }
         }
-        JSONObject json = new JSONObject(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
-        String tag = json.getString("tag_name");
-        if (!tag.startsWith("v") || !VERSION.matcher(tag.substring(1)).matches()) {
-            throw new IOException("Invalid release tag");
-        }
-        String version = tag.substring(1);
-        String name = "WeChatFocus-" + version + ".apk";
-        JSONArray assets = json.getJSONArray("assets");
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject asset = assets.getJSONObject(i);
-            if (!name.equals(asset.optString("name"))) continue;
-            String url = asset.getString("browser_download_url");
-            String digest = asset.getString("digest");
-            long size = asset.getLong("size");
-            if (!url.equals(DOWNLOAD + tag + "/" + name)
-                    || !digest.matches("sha256:[0-9a-f]{64}") || size <= 0 || size > APK_LIMIT) {
-                throw new IOException("Invalid APK metadata");
-            }
-            return new Release(version, url, digest.substring(7), size);
-        }
-        throw new IOException("APK missing");
+        return new JSONObject(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
     }
 
     private void offer(Release release) {
